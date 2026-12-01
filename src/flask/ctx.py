@@ -485,26 +485,59 @@ class AppContext:
 
         collect_errors = _CollectErrors()
 
-        if self._request is not None:
-            with collect_errors:
-                self.app.do_teardown_request(self, exc)
+        try:
+            if self._request is not None:
+                with collect_errors:
+                    self.app.do_teardown_request(self, exc)
+
+                with collect_errors:
+                    self._request.close()
 
             with collect_errors:
-                self._request.close()
+                self.app.do_teardown_appcontext(self, exc)
+        finally:
+            # Pair the ContextVar switch made in ``push`` with its reset.
+            # Restore the previous context layer even if teardown cleanup
+            # raised; the errors are collected and re-raised after this.
+            token = self._cv_token
+            self._cv_token = None
 
-        with collect_errors:
-            self.app.do_teardown_appcontext(self, exc)
-
-        _cv_app.reset(self._cv_token)
-        self._cv_token = None
+            if token is not None:
+                _cv_app.reset(token)
 
         with collect_errors:
             appcontext_popped.send(self.app, _async_wrapper=self.app.ensure_sync)
 
         collect_errors.raise_any("Errors during context teardown")
 
+    def _rollback_push(self) -> None:
+        """Undo a binding made by :meth:`push` when entering failed.
+
+        If ``push`` set the context variable but initialization such as the
+        ``appcontext_pushed`` signal or session loading raised, the context
+        manager's ``__enter__`` propagates the error and ``__exit__`` is not
+        called. Reset the token here so the previous context layer is
+        restored instead of leaving the partially pushed context active.
+        """
+        token = self._cv_token
+        self._cv_token = None
+        self._push_count = 0
+
+        if token is not None:
+            try:
+                _cv_app.reset(token)
+            except ValueError:
+                # The token belongs to a different context, such as an async
+                # task boundary that copied the context; that binding is
+                # discarded with the context it was created in.
+                pass
+
     def __enter__(self) -> te.Self:
-        self.push()
+        try:
+            self.push()
+        except BaseException:
+            self._rollback_push()
+            raise
         return self
 
     def __exit__(

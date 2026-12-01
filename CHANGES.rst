@@ -15,6 +15,11 @@ Unreleased
     shows a deprecation warning, and will continue to work during the
     deprecation period. :issue:`5815`
 -   All teardown callbacks are called, even if any raise an error. :pr:`5928`
+-   The active context is restored to the previous layer when a context is
+    popped, even if teardown cleanup raises, and a partially pushed context is
+    rolled back if entering it fails after the context variable was bound.
+    This keeps nested requests, the test client's preserved contexts, and
+    async tasks from observing a released request or a stale context.
 -   The ``should_ignore_error`` is deprecated. Handle errors as needed in
     teardown handlers instead. :issue:`5816`
 -   ``template_filter``, ``template_test``, and ``template_global`` decorators

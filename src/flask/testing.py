@@ -232,11 +232,21 @@ class FlaskClient(Client):
         # within a single block.
         self._context_stack.close()
 
-        response = super().open(
-            request,
-            buffered=buffered,
-            follow_redirects=follow_redirects,
-        )
+        try:
+            response = super().open(
+                request,
+                buffered=buffered,
+                follow_redirects=follow_redirects,
+            )
+        except BaseException:
+            # The WSGI app appends its context to ``_new_contexts`` before
+            # popping it. If popping (and therefore teardown) raised, the
+            # context has already completed its cleanup and must not be
+            # re-pushed by this or a later request, which would run its
+            # teardown again and corrupt the context stack.
+            self._new_contexts.clear()
+            raise
+
         response.json_module = self.application.json  # type: ignore[assignment]
 
         # Re-push contexts that were preserved during the request.
