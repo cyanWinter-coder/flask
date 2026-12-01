@@ -2,16 +2,22 @@ from __future__ import annotations
 
 import collections.abc as c
 import hashlib
+import logging
 import typing as t
 from collections.abc import MutableMapping
 from datetime import datetime
 from datetime import UTC
 
 from itsdangerous import BadSignature
+from itsdangerous import BadTimeSignature
+from itsdangerous import SignatureExpired
 from itsdangerous import URLSafeTimedSerializer
 from werkzeug.datastructures import CallbackDict
+from werkzeug.http import dump_cookie
 
 from .json.tag import TaggedJSONSerializer
+
+_logger = logging.getLogger(__name__)
 
 if t.TYPE_CHECKING:  # pragma: no cover
     import typing_extensions as te
@@ -321,6 +327,17 @@ class SecureCookieSessionInterface(SessionInterface):
         )
 
     def open_session(self, app: Flask, request: Request) -> SecureCookieSession | None:
+        """Load the session from the signed request cookie.
+
+        A cookie that cannot be trusted is never loaded as data. An invalid
+        signature, unreadable timestamp, or expired timestamp each produce an
+        empty session and a log record explaining why, rather than raising.
+
+        .. versionchanged:: 3.2
+            Expired and invalid-timestamp cookies are handled separately with
+            their own log records instead of being caught as a generic bad
+            signature.
+        """
         s = self.get_signing_serializer(app)
         if s is None:
             return None
@@ -331,12 +348,39 @@ class SecureCookieSessionInterface(SessionInterface):
         try:
             data = s.loads(val, max_age=max_age)
             return self.session_class(data)
+        except SignatureExpired:
+            # A correctly signed session whose timestamp is too old. Its data
+            # must not be used, start from an empty session instead.
+            _logger.info("Session cookie expired, starting a new empty session.")
+            return self.session_class()
+        except BadTimeSignature:
+            # A correctly signed session with an unreadable timestamp.
+            _logger.info(
+                "Session cookie had an invalid timestamp, starting a new empty session."
+            )
+            return self.session_class()
         except BadSignature:
+            # The signature did not match, the cookie was tampered with or
+            # signed with an untrusted key. Never trust any of its contents.
+            _logger.warning(
+                "Session cookie had an invalid signature, starting a new empty session."
+            )
             return self.session_class()
 
     def save_session(
         self, app: Flask, session: SessionMixin, response: Response
     ) -> None:
+        """Write the session to the response as a signed cookie.
+
+        The cookie is serialized, signed, and size-checked before the response
+        is modified. If signing fails or the cookie would exceed
+        ``MAX_COOKIE_SIZE``, the problem is logged and no ``Set-Cookie`` header
+        is added, leaving the previously committed cookie in effect.
+
+        .. versionchanged:: 3.2
+            Signing and size failures no longer modify the response, and an
+            oversize cookie is skipped rather than written with a warning.
+        """
         name = self.get_cookie_name(app)
         domain = self.get_cookie_domain(app)
         path = self.get_cookie_path(app)
@@ -370,16 +414,45 @@ class SecureCookieSessionInterface(SessionInterface):
             return
 
         expires = self.get_expiration_time(app, session)
-        val = self.get_signing_serializer(app).dumps(dict(session))  # type: ignore[union-attr]
-        response.set_cookie(
+
+        # Serialize and sign before touching the response. If this fails the
+        # response is left unchanged, so the previously committed cookie stays
+        # the baseline instead of leaving a half-written session behind.
+        try:
+            val = self.get_signing_serializer(app).dumps(dict(session))  # type: ignore[union-attr]
+        except Exception:
+            _logger.exception(
+                "Could not serialize and sign the session, it was not saved."
+            )
+            return
+
+        # Build the full header up front so an oversize cookie is detected
+        # before the response gains a Set-Cookie header the browser would
+        # silently drop. ``dump_cookie`` only warns when too large, so check
+        # the size explicitly and leave the response untouched in that case.
+        cookie = dump_cookie(
             name,
             val,
             expires=expires,
-            httponly=httponly,
             domain=domain,
             path=path,
             secure=secure,
             partitioned=partitioned,
             samesite=samesite,
+            httponly=httponly,
+            max_size=response.max_cookie_size,
         )
+
+        # A limit of 0 disables the check, matching ``dump_cookie``.
+        max_cookie_size = response.max_cookie_size
+
+        if max_cookie_size and len(cookie) > max_cookie_size:
+            _logger.warning(
+                "Session cookie exceeded the %s byte size limit, the session"
+                " changes were not saved.",
+                max_cookie_size,
+            )
+            return
+
+        response.headers.add("Set-Cookie", cookie)
         response.vary.add("Cookie")

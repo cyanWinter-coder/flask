@@ -30,6 +30,14 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   A session cookie with an invalid signature, invalid timestamp, or expired
+    signature is discarded and starts an empty session. Distinct log records
+    now explain which case occurred instead of handling them all silently.
+-   The session cookie is fully serialized and checked before the response is
+    modified. If signing fails or the cookie exceeds ``MAX_COOKIE_SIZE``, no
+    ``Set-Cookie`` header is written and the issue is logged, so the last
+    successfully committed cookie remains the baseline instead of leaving a
+    half-written session that browsers would reject.
 
 
 Version 3.1.3
