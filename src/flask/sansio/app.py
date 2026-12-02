@@ -57,6 +57,27 @@ def _make_timedelta(value: timedelta | int | None) -> timedelta | None:
     return timedelta(seconds=value)
 
 
+class _PendingRegistration:
+    """Collects the URL rules and view functions added while a blueprint
+    tree is being registered, so they can be applied to the app
+    atomically once the whole tree has registered successfully. If
+    registration fails, nothing is applied and the app's routing state
+    is left untouched.
+    """
+
+    def __init__(self) -> None:
+        self.rules: list[tuple[Rule, str, ft.RouteCallable | None]] = []
+        self.view_functions: dict[str, ft.RouteCallable] = {}
+
+
+def _walk_blueprint_tree(blueprint: Blueprint) -> cabc.Iterator[Blueprint]:
+    """Yield a blueprint and all its nested blueprints, depth first."""
+    yield blueprint
+
+    for child, _ in blueprint._blueprints:
+        yield from _walk_blueprint_tree(child)
+
+
 class App(Scaffold):
     """The flask object implements a WSGI application and acts as the central
     object.  It is passed the name of the module or package of the
@@ -402,6 +423,12 @@ class App(Scaffold):
         #:    app.url_map.converters['list'] = ListConverter
         self.url_map = self.url_map_class(host_matching=host_matching)
 
+        #: Holds URL rules staged by an in-progress
+        #: :meth:`register_blueprint` call, or ``None`` if no blueprint
+        #: is being registered. Rules are only moved to
+        #: :attr:`url_map` once the whole blueprint tree succeeds.
+        self._pending_registration: _PendingRegistration | None = None
+
         self.subdomain_matching = subdomain_matching
 
         # tracks internally if the application already handled at least one
@@ -576,6 +603,15 @@ class App(Scaffold):
         Calls the blueprint's :meth:`~flask.Blueprint.register` method after
         recording the blueprint in the application's :attr:`blueprints`.
 
+        Registration is atomic for the whole blueprint tree, including
+        nested blueprints. URL rules (including static routes) are
+        staged while the tree registers and are only added to
+        :attr:`url_map` once every blueprint in the tree has registered
+        successfully. If any blueprint fails, for example because of a
+        name conflict or an endpoint that would overwrite an existing
+        view function, the error is raised and the app's URL map, view
+        functions, and blueprint registry are left unchanged.
+
         :param blueprint: The blueprint to register.
         :param url_prefix: Blueprint routes will be prefixed with this.
         :param subdomain: Blueprint routes will match on this subdomain.
@@ -585,6 +621,11 @@ class App(Scaffold):
             :class:`~flask.blueprints.BlueprintSetupState`. They can be
             accessed in :meth:`~flask.Blueprint.record` callbacks.
 
+        .. versionchanged:: 3.2
+            Registration is atomic. If registering the blueprint tree
+            fails, URL rules and static routes that were already staged
+            are rolled back instead of leaving the app half-registered.
+
         .. versionchanged:: 2.0.1
             The ``name`` option can be used to change the (pre-dotted)
             name the blueprint is registered with. This allows the same
@@ -593,7 +634,38 @@ class App(Scaffold):
 
         .. versionadded:: 0.7
         """
-        blueprint.register(self, options)
+        prev_pending = self._pending_registration
+        pending = _PendingRegistration()
+        self._pending_registration = pending
+        prev_blueprint_names = set(self.blueprints)
+        prev_registered_once = {
+            bp: bp._got_registered_once for bp in _walk_blueprint_tree(blueprint)
+        }
+
+        try:
+            blueprint.register(self, options)
+        except Exception:
+            # Roll back the blueprint registry and registration flags.
+            # The URL map and view functions were never touched, since
+            # rules are staged in `pending` until success.
+            for name in set(self.blueprints) - prev_blueprint_names:
+                del self.blueprints[name]
+
+            for bp, was_registered in prev_registered_once.items():
+                bp._got_registered_once = was_registered
+
+            raise
+        else:
+            # The whole tree registered successfully, apply the staged
+            # rules and view functions. Rules were already validated
+            # against the URL map when staged, so this cannot fail.
+            for rule_obj, endpoint, view_func in pending.rules:
+                self.url_map.add(rule_obj)
+
+                if view_func is not None:
+                    self.view_functions[endpoint] = view_func
+        finally:
+            self._pending_registration = prev_pending
 
     def iter_blueprints(self) -> t.ValuesView[Blueprint]:
         """Iterates over all blueprints by the order they were registered.
@@ -650,6 +722,32 @@ class App(Scaffold):
 
         rule_obj = self.url_rule_class(rule, methods=methods, **options)
         rule_obj.provide_automatic_options = provide_automatic_options  # type: ignore[attr-defined]
+
+        pending = self._pending_registration
+
+        if pending is not None:
+            # A blueprint tree is being registered. Stage the rule
+            # instead of adding it, so a failure partway through leaves
+            # the URL map unchanged. Validate the rule against the real
+            # map now (converters, compilation) so that applying the
+            # staged rules later cannot fail.
+            rule_obj.empty().bind(self.url_map)
+
+            if view_func is not None:
+                old_func = pending.view_functions.get(
+                    endpoint, self.view_functions.get(endpoint)
+                )
+
+                if old_func is not None and old_func != view_func:
+                    raise AssertionError(
+                        "View function mapping is overwriting an existing"
+                        f" endpoint function: {endpoint}"
+                    )
+
+                pending.view_functions[endpoint] = view_func
+
+            pending.rules.append((rule_obj, endpoint, view_func))
+            return
 
         self.url_map.add(rule_obj)
         if view_func is not None:

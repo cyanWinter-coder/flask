@@ -30,6 +30,10 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   ``register_blueprint`` is atomic for the whole blueprint tree. URL rules
+    and static routes are staged while nested blueprints register, and are
+    rolled back if any blueprint in the tree fails, instead of leaving the
+    app half-registered.
 
 
 Version 3.1.3

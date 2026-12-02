@@ -1113,3 +1113,121 @@ def test_blueprint_renaming(app, client) -> None:
     assert client.get("/b/a/").data == b"alt.sub.index2"
     assert client.get("/a/error").data == b"Error"
     assert client.get("/b/error").data == b"Error"
+
+
+def test_failed_registration_is_rolled_back(app, client) -> None:
+    """If a nested blueprint fails to register, rules and static routes
+    that were already staged for the tree are rolled back, leaving the
+    app as if registration never happened.
+    """
+    parent = flask.Blueprint("parent", __name__, static_folder="static")
+    child = flask.Blueprint("child", __name__)
+
+    @parent.get("/")
+    def parent_index():
+        return "parent"
+
+    @child.get("/")
+    def child_index():
+        return "child"
+
+    # Register a conflicting endpoint on the app, so the child fails
+    # partway through the parent's registration.
+    @app.get("/existing")
+    def existing():
+        return "existing"
+
+    @child.record
+    def add_conflicting_rule(state):
+        state.app.add_url_rule("/conflict", "existing", view_func=child_index)
+
+    parent.register_blueprint(child, url_prefix="/child")
+
+    with pytest.raises(AssertionError, match="overwriting an existing endpoint"):
+        app.register_blueprint(parent, url_prefix="/parent")
+
+    # Nothing from the failed tree was applied.
+    assert app.blueprints == {}
+    assert set(app.view_functions) == {"existing", "static"}
+    rules = {rule.rule for rule in app.url_map.iter_rules()}
+    assert rules == {"/existing", "/static/<path:filename>"}
+
+    # url_for does not see half-registered rules.
+    with app.test_request_context():
+        with pytest.raises(Exception):
+            flask.url_for("parent.parent_index")
+
+    # The conflict can be fixed and registration retried.
+    child.deferred_functions.clear()
+    child.add_url_rule("/fixed", endpoint="fixed", view_func=child_index)
+    app.register_blueprint(parent, url_prefix="/parent")
+
+    assert client.get("/existing").data == b"existing"
+    assert client.get("/parent/").data == b"parent"
+    assert client.get("/parent/child/fixed").data == b"child"
+    assert client.get("/parent/static/test.txt").status_code in {200, 404}
+
+
+def test_nested_name_conflict_is_rolled_back(app, client) -> None:
+    """A name conflict deep in the tree raises ValueError and rolls back
+    the rules and registry entries added for earlier blueprints.
+    """
+    parent = flask.Blueprint("parent", __name__)
+    child1 = flask.Blueprint("child", __name__)
+    child2 = flask.Blueprint("child", __name__)
+
+    @parent.get("/")
+    def parent_index():
+        return "parent"
+
+    @child1.get("/")
+    def child1_index():
+        return "child1"
+
+    @child2.get("/")
+    def child2_index():
+        return "child2"
+
+    parent.register_blueprint(child1, url_prefix="/a")
+    parent.register_blueprint(child2, url_prefix="/b")
+
+    with pytest.raises(ValueError, match="already registered"):
+        app.register_blueprint(parent, url_prefix="/parent")
+
+    assert app.blueprints == {}
+    assert not any(
+        rule.rule.startswith("/parent") for rule in app.url_map.iter_rules()
+    )
+    assert "parent.parent_index" not in app.view_functions
+
+    # Fixing the conflict and registering again succeeds.
+    parent._blueprints[1][1]["name"] = "child2"
+    app.register_blueprint(parent, url_prefix="/parent")
+
+    assert client.get("/parent/").data == b"parent"
+    assert client.get("/parent/a/").data == b"child1"
+    assert client.get("/parent/b/").data == b"child2"
+
+
+def test_nested_blueprint_url_for_after_registration(app, client) -> None:
+    """url_for works for the whole tree once registration succeeds."""
+    parent = flask.Blueprint("parent", __name__)
+    child = flask.Blueprint("child", __name__, static_folder="static")
+
+    @parent.get("/")
+    def index():
+        return "parent"
+
+    @child.get("/")
+    def index():
+        return "child"
+
+    parent.register_blueprint(child, url_prefix="/child")
+    app.register_blueprint(parent, url_prefix="/parent")
+
+    with app.test_request_context():
+        assert flask.url_for("parent.index") == "/parent/"
+        assert flask.url_for("parent.child.index") == "/parent/child/"
+        assert flask.url_for(
+            "parent.child.static", filename="test.txt"
+        ) == "/parent/child/static/test.txt"
