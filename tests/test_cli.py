@@ -1,9 +1,12 @@
 # This file was part of Flask-CLI and was modified under the terms of
 # its Revised BSD License. Copyright © 2015 CERN.
 import importlib.metadata
+import json
 import os
 import platform
+import signal
 import ssl
+import subprocess
 import sys
 import types
 from functools import partial
@@ -518,6 +521,132 @@ class TestRoutes:
         assert "Host" in result.output
 
 
+class TestConfigShow:
+    @pytest.fixture
+    def app(self):
+        app = Flask(__name__)
+        app.config.update(
+            TESTING=True,
+            SECRET_KEY="dev-secret",
+            DATABASE_PASSWORD="db-password",
+            API_TOKEN="api-token",
+            PLAIN_VALUE="plain",
+            UNSERIALIZABLE=object(),
+        )
+        return app
+
+    @pytest.fixture
+    def invoke(self, app, runner):
+        cli = FlaskGroup(create_app=lambda: app)
+        return partial(runner.invoke, cli)
+
+    def test_group_registered(self):
+        from flask.cli import cli
+
+        assert "config" in cli.commands
+        assert "show" in cli.commands["config"].commands
+
+    def test_plain_output_redacts_secrets(self, invoke):
+        result = invoke(["config", "show"])
+        assert result.exit_code == 0
+        assert "SECRET_KEY" in result.output
+        assert "DATABASE_PASSWORD" in result.output
+        assert "API_TOKEN" in result.output
+        assert "dev-secret" not in result.output
+        assert "db-password" not in result.output
+        assert "api-token" not in result.output
+        assert "***" in result.output
+        assert "PLAIN_VALUE" in result.output
+        assert "plain" in result.output
+
+    def test_json_output_is_machine_readable(self, invoke):
+        result = invoke(["config", "show", "--json"])
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data["SECRET_KEY"] == "***"
+        assert data["DATABASE_PASSWORD"] == "***"
+        assert data["API_TOKEN"] == "***"
+        assert data["PLAIN_VALUE"] == "plain"
+        assert data["TESTING"] is True
+        # No secret value leaks anywhere in the serialized output.
+        assert "dev-secret" not in result.output
+        assert "db-password" not in result.output
+
+    def test_json_fallback_for_unserializable(self, invoke):
+        result = invoke(["config", "show", "--json", "--key", "UNSERIALIZABLE"])
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        value = data["UNSERIALIZABLE"]
+        assert isinstance(value, str)
+        assert value.startswith("<object object at")
+
+    def test_show_secrets(self, invoke):
+        result = invoke(["config", "show", "--show-secrets", "--key", "SECRET_KEY"])
+        assert result.exit_code == 0
+        assert "dev-secret" in result.output
+        assert "***" not in result.output
+
+    def test_show_secrets_json(self, invoke):
+        result = invoke(
+            ["config", "show", "--json", "--show-secrets", "--key", "API_TOKEN"]
+        )
+        assert result.exit_code == 0
+        assert json.loads(result.output) == {"API_TOKEN": "api-token"}
+
+    def test_key_filter_single_and_multiple(self, invoke):
+        result = invoke(["config", "show", "--json", "--key", "PLAIN_VALUE"])
+        assert result.exit_code == 0
+        assert set(json.loads(result.output)) == {"PLAIN_VALUE"}
+
+        result = invoke(
+            [
+                "config",
+                "show",
+                "--json",
+                "--key",
+                "PLAIN_VALUE",
+                "--key",
+                "TESTING",
+            ]
+        )
+        assert result.exit_code == 0
+        assert set(json.loads(result.output)) == {"PLAIN_VALUE", "TESTING"}
+
+    def test_unknown_key_usage_error(self, invoke):
+        result = invoke(["config", "show", "--key", "DOES_NOT_EXIST"])
+        assert result.exit_code == 2
+        assert "DOES_NOT_EXIST" in result.output
+        # Validation fails before any config value is written.
+        assert "dev-secret" not in result.output
+        assert "PLAIN_VALUE" not in result.output
+
+    def test_unknown_key_multiple(self, invoke):
+        result = invoke(["config", "show", "--key", "PLAIN_VALUE", "--key", "MISSING"])
+        assert result.exit_code == 2
+        assert "MISSING" in result.output
+
+    def test_discovery_error_exit_code(self, runner):
+        from flask.cli import cli
+
+        result = runner.invoke(cli, ["config", "show"])
+        assert result.exit_code == 2
+        assert "FLASK_APP" in result.output
+
+    def test_help_without_app(self, runner):
+        from flask.cli import cli
+
+        result = runner.invoke(cli, ["config", "show", "--help"])
+        assert result.exit_code == 0
+        assert "--json" in result.output
+        assert "--show-secrets" in result.output
+
+    def test_run_command_still_available(self, invoke):
+        result = invoke(["--help"])
+        assert result.exit_code == 0
+        assert "run" in result.output
+        assert "config" in result.output
+
+
 def dotenv_not_available():
     try:
         import dotenv  # noqa: F401
@@ -525,6 +654,42 @@ def dotenv_not_available():
         return True
 
     return False
+
+
+def test_sigint_exit_code(tmp_path: Path) -> None:
+    """Ctrl-C exits with the POSIX convention 128 + SIGINT (130), not 1."""
+    (tmp_path / "sigapp.py").write_text(
+        "import sys\n"
+        "import time\n"
+        "from flask import Flask\n"
+        "app = Flask('sigapp')\n"
+        "@app.cli.command('wait')\n"
+        "def wait_cmd():\n"
+        "    print('ready', flush=True)\n"
+        "    time.sleep(30)\n"
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "flask", "--app", "sigapp", "wait"],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    try:
+        # Wait until the child command is running, so ``main`` has already
+        # installed its SIGINT handler before the signal is delivered.
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        proc.send_signal(signal.SIGINT)
+        stderr = proc.communicate(timeout=10)[1]
+    finally:
+        proc.kill()
+        proc.wait()
+
+    assert proc.returncode == 130
+    assert "Aborted!" in stderr
 
 
 need_dotenv = pytest.mark.skipif(

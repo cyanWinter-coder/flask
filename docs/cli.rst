@@ -146,6 +146,38 @@ context will be active, and the app instance will be imported. ::
 Use :meth:`~Flask.shell_context_processor` to add other automatic imports.
 
 
+Show Configuration
+------------------
+
+The :func:`config show <cli.config_show_command>` command prints the
+application's current :data:`~Flask.config`. The application is discovered and
+its configuration is fully loaded before anything is written, so a discovery or
+configuration error never produces partial output. ::
+
+    $ flask --app hello config show
+    APPLICATION_ROOT  /
+    DEBUG             false
+    SECRET_KEY        ***
+    TESTING           true
+
+Keys whose names look like they may contain a secret, such as ``SECRET_KEY`` or
+a name containing ``PASSWORD`` or ``TOKEN``, have their values redacted. Pass
+``--show-secrets`` to print them anyway.
+
+Pass ``--json`` for machine-readable output, suitable for parsing in scripts.
+Values are serialized with the application's JSON provider; values that cannot
+be serialized fall back to their ``repr``. ::
+
+    $ flask --app hello config show --json --key DEBUG --key SECRET_KEY
+    {
+      "DEBUG": false,
+      "SECRET_KEY": "***"
+    }
+
+Use ``--key NAME``, which may be given multiple times, to limit the output to
+specific config keys. An unknown key is a usage error and exits with code 2.
+
+
 .. _dotenv:
 
 Environment Variables From dotenv

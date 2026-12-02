@@ -7,11 +7,14 @@ import inspect
 import os
 import platform
 import re
+import signal
 import sys
+import threading
 import traceback
 import typing as t
 from functools import update_wrapper
 from operator import itemgetter
+from types import FrameType
 from types import ModuleType
 
 import click
@@ -594,6 +597,7 @@ class FlaskGroup(AppGroup):
             self.add_command(run_command)
             self.add_command(shell_command)
             self.add_command(routes_command)
+            self.add_command(config_group)
 
         self._loaded_plugin_commands = False
 
@@ -1106,6 +1110,108 @@ def routes_command(sort: str, all_methods: bool) -> None:
         click.echo(template.format(*row))
 
 
+#: Value shown instead of a config value that may contain a secret.
+REDACTED_VALUE = "***"
+
+#: Substrings that mark a config key as potentially holding a secret.
+_SECRET_NAME_PARTS = ("SECRET", "PASSWORD", "TOKEN", "API_KEY", "PRIVATE_KEY")
+
+
+def _is_secret_key(key: str) -> bool:
+    """Check whether a config key's name indicates it may hold a secret."""
+    name = key.upper()
+    return any(part in name for part in _SECRET_NAME_PARTS)
+
+
+def _serialize_config_value(app: Flask, value: t.Any) -> t.Any:
+    """Serialize a config value for machine-readable output.
+
+    Values that the app's JSON provider cannot serialize fall back to
+    their ``repr`` instead of failing the whole command.
+    """
+    try:
+        app.json.dumps(value)
+    except TypeError:
+        return repr(value)
+
+    return value
+
+
+@click.group("config", short_help="Inspect the application's configuration.")
+def config_group() -> None:
+    """Commands for inspecting the configuration of a Flask application."""
+
+
+@config_group.command("show", short_help="Show the application's configuration.")
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Output the configuration as JSON instead of a formatted table.",
+)
+@click.option(
+    "--key",
+    "keys",
+    multiple=True,
+    metavar="NAME",
+    help="Only show this config key. May be given multiple times.",
+)
+@click.option(
+    "--show-secrets",
+    is_flag=True,
+    help="Show values whose keys may contain secrets instead of redacting them.",
+)
+@with_appcontext
+def config_show_command(
+    as_json: bool, keys: tuple[str, ...], show_secrets: bool
+) -> None:
+    """Show the application's current configuration.
+
+    The application is discovered and its configuration is fully loaded
+    before any output is produced, so a configuration or discovery error
+    never results in a partially written result. Values whose key name
+    looks like a secret, such as ``SECRET_KEY``, are redacted unless
+    ``--show-secrets`` is given.
+    """
+    app = current_app._get_current_object()
+    config = app.config
+
+    missing = [key for key in keys if key not in config]
+
+    if missing:
+        raise click.UsageError(
+            f"Unknown config key{'s' if len(missing) > 1 else ''}: "
+            + ", ".join(repr(key) for key in missing)
+            + "."
+        )
+
+    names = list(keys) if keys else sorted(config)
+    redacted = [name for name in names if not show_secrets and _is_secret_key(name)]
+
+    def value_for(name: str) -> t.Any:
+        if name in redacted:
+            return REDACTED_VALUE
+
+        return _serialize_config_value(app, config[name])
+
+    data = {name: value_for(name) for name in names}
+
+    if as_json:
+        click.echo(app.json.dumps(data, indent=2))
+        return
+
+    width = max((len(name) for name in names), default=0)
+    template = f"{{key:<{width}}}  {{value}}"
+
+    for name in names:
+        value = data[name]
+
+        if not isinstance(value, str):
+            value = app.json.dumps(value)
+
+        click.echo(template.format(key=name, value=value))
+
+
 cli = FlaskGroup(
     name="flask",
     help="""\
@@ -1118,7 +1224,30 @@ in the current directory.
 )
 
 
+#: Exit code used when the command is interrupted with Ctrl-C (SIGINT).
+#: Follows the POSIX convention of 128 plus the signal number.
+EX_SIGINT = 130
+
+
+def _sigint_handler(signum: int, frame: FrameType | None) -> t.NoReturn:
+    # Click catches KeyboardInterrupt and turns it into an "Aborted!"
+    # message with exit code 1. Exit directly so the stable POSIX
+    # convention of 128 + SIGINT (130) is preserved for scripts.
+    click.echo("Aborted!", err=True)
+    raise SystemExit(EX_SIGINT)
+
+
 def main() -> None:
+    # Install a SIGINT handler so Ctrl-C uses the stable POSIX convention
+    # 128 + SIGINT (130) instead of Click's generic exit code 1. Only the
+    # main thread can set handlers, and Windows has its own console event
+    # semantics, so keep Click's default handling in those cases.
+    if (
+        sys.platform != "win32"
+        and threading.current_thread() is threading.main_thread()
+    ):
+        signal.signal(signal.SIGINT, _sigint_handler)
+
     cli.main()
 
 

@@ -30,6 +30,11 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add the ``flask config show`` command to inspect the application's
+    configuration, with ``--json`` machine-readable output, ``--key``
+    filtering, and redaction of values whose keys may contain secrets.
+-   The ``flask`` command exits with code 130 (128 + SIGINT) when
+    interrupted with Ctrl-C, instead of 1.
 
 
 Version 3.1.3
