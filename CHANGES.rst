@@ -30,6 +30,17 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   ``stream_template`` and ``stream_template_string`` now load the template
+    and produce the first chunk while still inside the view, making template
+    loading and first-chunk output a rollback-able stage. A failure before the
+    first byte is committed goes through the normal request error handling and
+    returns a proper error response instead of a ``200`` with a truncated
+    page. If rendering fails after the first chunk has been committed, one
+    locatable error is logged with the template name and location and the
+    stream is closed cleanly; no traceback or frame locals are written to the
+    response. The ``template_rendered`` signal is sent only after the whole
+    template renders successfully, while ``render_template``, context
+    processors, and the signal arguments are unchanged.
 
 
 Version 3.1.3
